@@ -1,21 +1,3 @@
-// مدير الجلسات: كل رقم واتساب ليه سوكيت لوحده وحالة لوحده في الداتابيز.
-//
-// القواعد:
-//   - كل رقم بياخد توكن سري عند أول ربط ناجح. التوكن ده هو المفتاح الوحيد
-//     لحالة الجلسة، ومفيش endpoint بيرجع حالة رقم تاني.
-//   - عدد الجلسات اللي بتشتغل في نفس الوقت محدود بـ MAX_SESSIONS.
-//   - الجلسة اللي بتفضل مفتوحة من غير ربط بتتقفل لوحدها بعد شوية.
-//
-// حاجات الربط بالكود (اتظبطت بعد أول تجربة حقيقية):
-//   - نسخة واتساب لازم تكون أحدث نسخة، مش اللي جوه المكتبة. بنجيبها من
-//     fetchLatestBaileysVersion وبنسجّلها في /healthz.
-//   - لو السوكيت قفل قبل ما الموبايل يكتب الكود، الكود بيموت. لازم السوكيت
-//     يترجع يتفتح فورًا، مش نفضل ماسكين سوكيت ميت.
-//   - Baileys بيسجّل creds.me وقت طلب الكود. لو الربط ما كملش وسبناه،
-//     الاتصال اللي بعده بيحاول يعمل login بمفاتيح مش مسجلة ويفشل. بنمسحه.
-//   - الرقم لازم يبقى بصيغة دولية. الصفر اللي في الأول بيخلي واتساب يرفض
-//     الربط من غير ما يقول السبب، فبنرفضه إحنا برسالة واضحة.
-
 import makeWASocket, {
   Browsers,
   DisconnectReason,
@@ -303,9 +285,16 @@ export async function startSession(number, { force = false } = {}) {
 
     // لو الربط ما كملش، creds.me بيفضل متسجل، وBaileys بيعتبر إن الجهاز
     // مسجل فيحاول يعمل login بمفاتيح مش مسجلة على السيرفر → فشل.
+    // كود الربط اللي المستخدم بيكتبه دلوقتي بيتبني على creds.pairingCode.
+    // لو مسحناه وانت لسه بتكتب الكود، واتساب بيرفضه ويقول "Couldn't link device".
+    const pairingFresh =
+      Boolean(state.creds.pairingCode) &&
+      Boolean(session.pairingIssuedAt) &&
+      Date.now() - session.pairingIssuedAt < 120_000;
+
     if (!state.creds.registered && (state.creds.me || state.creds.pairingCode)) {
       state.creds.me = undefined;
-      state.creds.pairingCode = undefined;
+      if (!pairingFresh) state.creds.pairingCode = undefined;
       await saveCreds().catch((err) =>
         logger.warn({ number, err: err.message }, 'could not clear half-finished pairing creds'),
       );
@@ -322,6 +311,9 @@ export async function startSession(number, { force = false } = {}) {
       logger: waLogger,
       browser: Browsers.macOS('Chrome'),
       version: waVersion ?? undefined,
+      // السوكيت بيفضل مفتوح وقت أطول، عشان الكود ميموتش قبل ما المستخدم يكتبه.
+      qrTimeout: 180_000,
+      connectTimeoutMs: 60_000,
       syncFullHistory: false,
       markOnlineOnConnect: false,
       getMessage: async () => undefined,
