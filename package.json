@@ -1,0 +1,27 @@
+{
+  "name": "sticker-bot-web",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp sound-sticker bot: multi-user pairing page, admin dashboard, Postgres auth state, deployable on Railway",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node --check src/index.js && node --check src/sessions.js && node --check src/handlers.js && node --check src/admin.js && node --check src/tokens.js && node --check src/ffmpeg.js",
+    "hash-password": "node scripts/hash-password.mjs"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.2.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0"
+  },
+  "optionalDependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "@ffprobe-installer/ffprobe": "^2.1.2"
+  }
+}

@@ -1,0 +1,11 @@
+# Railway: needs ffmpeg next to Node, otherwise the bot cannot build stickers.
+# Root Directory must be `backend` for this file to be used.
+[phases.setup]
+nixPkgs = ["nodejs_22", "ffmpeg"]
+aptPkgs = ["ffmpeg"]
+
+[phases.install]
+cmds = ["npm install"]
+
+[start]
+cmd = "npm start"
