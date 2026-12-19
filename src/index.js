@@ -1,378 +1,388 @@
-// السيرفر: API للصفحة العامة ولوحة التحكم. كل رقم واتساب ليه جلسته وتوكنه.
-//
-// الأمان:
-//   - الصفحة العامة بتتكلم بتوكن الجلسة (x-session-token)، والتوكن بيتسلّم مرة
-//     واحدة للمتصفح اللي ربط الرقم، ومفيش endpoint بيرجع حالة رقم تاني.
-//   - لوحة التحكم بتتكلم بتوكن أدمن (x-admin-token) بعد يوزر وباسورد متشفرين.
-//   - الربط محدود لكل IP ولكل رقم، وعدد الجلسات محدود بـ MAX_SESSIONS.
-//   - مفيش أي endpoint بيرجع الـ creds أو مفاتيح Signal، لا قراءة ولا تصدير.
+// الصفحة الرئيسية: صاحب الرقم بيربط رقمه، بياخد توكن سري مرة واحدة،
+// وبعد كده كل طلب بيروح بالتوكن ده. الصفحة مش بتشوف غير جلسة صاحبها.
 
-import { existsSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+const TOKEN_KEY = 'stickerbot.token';
+const NUMBER_KEY = 'stickerbot.number';
 
-import express from 'express';
-import { rateLimit } from 'express-rate-limit';
+const $ = (id) => document.getElementById(id);
 
-import { checkAdminToken, issueAdminToken, revokeAdminToken } from './admin.js';
-import { config } from './config.js';
-import {
-  closeDb,
-  connectionInfo,
-  countUsers,
-  getSession,
-  initDb,
-  listUsers,
-  recentEvents,
-  setUserBlocked,
-} from './db.js';
-import { ffmpegPath, ffprobePath, hasFfmpeg, hasFfprobe } from './ffmpeg.js';
-import { logger } from './logger.js';
-import * as manager from './sessions.js';
-import { verifyPassword } from './tokens.js';
+const el = {
+  pairCard: $('pairCard'),
+  numberInput: $('numberInput'),
+  pairBtn: $('pairBtn'),
+  codeBox: $('codeBox'),
+  codeInput: $('codeInput'),
+  codeNumber: $('codeNumber'),
+  copyBtn: $('copyBtn'),
+  waitHint: $('waitHint'),
+  pairError: $('pairError'),
+  statusCard: $('statusCard'),
+  dot: $('dot'),
+  stateText: $('stateText'),
+  stateHint: $('stateHint'),
+  stickerCount: $('stickerCount'),
+  messageCount: $('messageCount'),
+  maxSeconds: $('maxSeconds'),
+  events: $('events'),
+  sessionNote: $('sessionNote'),
+  logoutBtn: $('logoutBtn'),
+  usersCard: $('usersCard'),
+  usersTotal: $('usersTotal'),
+  usersList: $('usersList'),
+};
 
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const webDir = path.join(rootDir, '..', 'frontend', 'public');
-
-function fail(message) {
-  console.error(`\n[خطأ] ${message}\n`);
-  process.exit(1);
-}
-
-if (!config.databaseUrl) {
-  fail('DATABASE_URL فاضي. حط رابط Postgres (Neon أو Railway) في متغيرات البيئة.');
-}
-if (!config.adminUsername || !config.adminPasswordHash) {
-  logger.warn('ADMIN_USERNAME أو ADMIN_PASSWORD_HASH ناقص، لوحة التحكم هتفضل مقفولة.');
-}
-
-const ffmpegReady = hasFfmpeg();
-if (!ffmpegReady) logger.error('ffmpeg مش موجود على السيرفر. البوت مش هيعرف يعمل ستيكرات.');
-if (!hasFfprobe()) logger.warn('ffprobe مش موجود، الستيكرات هتطلع من غير صوت.');
-
-const app = express();
-app.disable('x-powered-by');
-app.set('trust proxy', 1);
-
-// CORS: لو CORS_ORIGIN فيه دومينات، بنسمح لها بس. لو فاضي بنسمح لأي أصل،
-// لأن التوكن هو الحماية الحقيقية (هيدر مش كوكي، فمفيش CSRF).
-const allowedOrigins = new Set(config.corsOrigins);
-
-app.use((req, res, next) => {
-  const origin = req.get('origin');
-  if (allowedOrigins.size === 0) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-  } else if (origin && allowedOrigins.has(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-  }
-  res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-session-token, x-admin-token');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Max-Age', '600');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
-  return next();
-});
-
-app.use(express.json({ limit: '8kb' }));
-
-// لو الفرونت اند موجود جنب الباك اند بنقدمه، فالصفحات بتشتغل بنفس المسارات
-// اللي على فيرسل: / و /login-john و /dashboard (من غير .html).
-// extensions: ['html'] هي اللي بتخلي /login-john يلاقي login-john.html.
-if (existsSync(webDir)) {
-  app.use(express.static(webDir, { extensions: ['html'], maxAge: '1h' }));
-  app.get(['/login-john', '/login-john.html'], (req, res) =>
-    res.sendFile(path.join(webDir, 'login-john.html')),
-  );
-  app.get(['/dashboard', '/dashboard.html'], (req, res) =>
-    res.sendFile(path.join(webDir, 'dashboard.html')),
-  );
-  app.get(['/', '/index.html'], (req, res) => res.sendFile(path.join(webDir, 'index.html')));
-}
-
-app.get('/', (req, res) => {
-  res.json({ ok: true, service: 'sticker-bot backend', sessions: manager.runningCount() });
-});
-
-app.get('/healthz', (req, res) => {
-  const wa = manager.whatsappVersion();
-  res.json({
-    ok: true,
-    ffmpeg: ffmpegReady,
-    ffmpegPath: ffmpegPath(),
-    ffprobePath: ffprobePath(),
-    whatsappVersion: wa.text,
-    whatsappVersionSource: wa.source,
-    whatsappVersionCheckedAt: wa.checkedAt,
-    databaseTls: connectionInfo.sslMode,
-    databaseVerified: connectionInfo.verified,
-    sessions: manager.runningCount(),
-    maxSessions: config.maxSessions,
-    uptimeSeconds: Math.round(process.uptime()),
-  });
-});
-
-const tooMany = (req, res) =>
-  res.status(429).json({ error: 'rate', message: 'محاولات كتير. استنى شوية وجرب تاني.' });
-
-const apiLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 600, legacyHeaders: false, handler: tooMany });
-const pairLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, legacyHeaders: false, handler: tooMany });
-const adminLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 10,
-  skipSuccessfulRequests: true,
-  legacyHeaders: false,
-  handler: tooMany,
-});
-
-app.use('/api', apiLimiter);
-
-// ---------------------------------------------------------------------------
-// عام: الربط
-// ---------------------------------------------------------------------------
-
-app.post('/api/pair', pairLimiter, async (req, res) => {
-  const { number } = req.body ?? {};
-  const result = await manager.requestPairing(number);
-  res.json(result);
-});
-
-app.get('/api/claim', (req, res) => {
-  const result = manager.readClaim(req.query.claim);
-  if (result.status === 'pending') return res.status(202).json({ status: 'pending' });
-  if (result.status === 'ready') {
-    return res.json({ status: 'ready', token: result.token, number: result.number });
-  }
-  return res.status(404).json({
-    status: result.status,
-    message: 'الطلب ده خلص أو انتهت صلاحيته. اطلب كود جديد.',
-  });
-});
-
-// ---------------------------------------------------------------------------
-// جلسة صاحب الرقم
-// ---------------------------------------------------------------------------
-
-async function sessionAuth(req, res, next) {
-  const number = await manager.numberForToken(req.get('x-session-token'));
-  if (!number) {
-    return res.status(401).json({ error: 'token', message: 'الجلسة مش معروفة. اربط الرقم تاني.' });
-  }
-  const row = await getSession(number);
-  if (!row) {
-    return res.status(401).json({ error: 'token', message: 'الجلسة مش موجودة. اربط الرقم تاني.' });
-  }
-  if (row.blocked) {
-    return res.status(403).json({ error: 'blocked', message: 'الجلسة دي موقوفة. كلم المطور.' });
-  }
-  req.sessionNumber = number;
-  return next();
-}
-
-app.get('/api/status', sessionAuth, async (req, res) => {
-  const number = req.sessionNumber;
-  const [state, events, usersTotal] = await Promise.all([
-    manager.sessionStatus(number),
-    recentEvents(number, 8),
-    countUsers(number),
-  ]);
-  res.json({ ...state, events, usersTotal, maxSessions: config.maxSessions });
-});
-
-app.post('/api/logout', sessionAuth, async (req, res) => {
-  await manager.resetSession(req.sessionNumber);
-  res.json({ ok: true });
-});
-
-app.get('/api/users', sessionAuth, async (req, res) => {
-  const number = req.sessionNumber;
-  const [users, total] = await Promise.all([listUsers(number, 50), countUsers(number)]);
-  res.json({ users, total });
-});
+let token = localStorage.getItem(TOKEN_KEY) || '';
+let pollTimer = null;
+let claimTimer = null;
+let pairing = false;
+let lastState = null;
 
 const onlyDigits = (value) => String(value ?? '').replace(/\D/g, '');
 
-app.post('/api/users/block', sessionAuth, async (req, res) => {
-  const number = onlyDigits(req.body?.number);
-  if (!manager.isPhone(number)) throw manager.httpError(400, 'الرقم مش صح.');
-  const row = await setUserBlocked(req.sessionNumber, number, true);
-  res.json({ ok: true, user: { number: row.number, blocked: row.blocked } });
-});
+// الرقم اللي بيتكتب هنا غالباً من غير كود الدولة، والسيرفر بيبعت لواتساب
+// اللي مكتوب بالحرف. فبنضيف كود مصر تلقائياً بدل ما الربط يفشل من غير سبب.
+const EG_DIAL = '20';
+function toIntlNumber(raw) {
+  let n = onlyDigits(raw);
+  if (n.startsWith('00')) n = n.slice(2);
+  if (n.startsWith('0')) return EG_DIAL + n.slice(1);      // 01012345678
+  if (n.length === 10 && n.startsWith('1')) return EG_DIAL + n; // 1012345678
+  return n;
+}
+const api = (path, options = {}) => window.apiRequest(path, { ...options, session: token });
 
-app.post('/api/users/unblock', sessionAuth, async (req, res) => {
-  const number = onlyDigits(req.body?.number);
-  if (!manager.isPhone(number)) throw manager.httpError(400, 'الرقم مش صح.');
-  const row = await setUserBlocked(req.sessionNumber, number, false);
-  res.json({ ok: true, user: { number: row.number, blocked: row.blocked } });
-});
-
-// ---------------------------------------------------------------------------
-// الأدمن
-// ---------------------------------------------------------------------------
-
-app.post('/api/admin/login', adminLimiter, async (req, res) => {
-  if (!config.adminUsername || !config.adminPasswordHash) {
-    throw manager.httpError(503, 'لوحة التحكم مش متظبطة على السيرفر (ADMIN_USERNAME / ADMIN_PASSWORD_HASH).');
-  }
-  const { username, password } = req.body ?? {};
-  const okUser = String(username ?? '') === config.adminUsername;
-  const okPassword = verifyPassword(String(password ?? ''), config.adminPasswordHash);
-  if (!okUser || !okPassword) throw manager.httpError(401, 'الاسم أو كلمة السر غلط.');
-  const { token, expiresAt } = issueAdminToken();
-  logger.info('admin logged in');
-  res.json({ token, expiresAt });
-});
-
-function adminAuth(req, res, next) {
-  const token = req.get('x-admin-token');
-  if (!checkAdminToken(token)) {
-    return res.status(401).json({ error: 'admin', message: 'محتاج تسجل دخول تاني.' });
-  }
-  return next();
+function showError(node, message) {
+  node.textContent = message;
+  node.hidden = false;
 }
 
-app.post('/api/admin/logout', adminAuth, (req, res) => {
-  revokeAdminToken(req.get('x-admin-token'));
-  res.json({ ok: true });
-});
+function hideError(node) {
+  node.textContent = '';
+  node.hidden = true;
+}
 
-app.get('/api/admin/sessions', adminAuth, async (req, res) => {
-  const sessions = await manager.adminSessions();
-  res.json({ sessions, running: manager.runningCount(), maxSessions: config.maxSessions });
-});
+function showPair(message) {
+  el.pairCard.hidden = false;
+  el.statusCard.hidden = true;
+  el.usersCard.hidden = true;
+  if (message) showError(el.pairError, message);
+}
 
-app.post('/api/admin/block', adminAuth, async (req, res) => {
-  const row = await manager.adminSetBlocked(onlyDigits(req.body?.number), true);
-  res.json({ ok: true, session: { number: row.number, blocked: row.blocked } });
-});
+function showStatus() {
+  el.pairCard.hidden = true;
+  el.statusCard.hidden = false;
+}
 
-app.post('/api/admin/unblock', adminAuth, async (req, res) => {
-  const row = await manager.adminSetBlocked(onlyDigits(req.body?.number), false);
-  res.json({ ok: true, session: { number: row.number, blocked: row.blocked } });
-});
+function forgetToken(message) {
+  token = '';
+  localStorage.removeItem(TOKEN_KEY);
+  stopPolling();
+  stopClaimPolling();
+  el.codeBox.hidden = true;
+  el.codeInput.value = '';
+  el.codeNumber.hidden = true;
+  showPair(message);
+}
 
-app.post('/api/admin/disconnect', adminAuth, async (req, res) => {
-  const number = onlyDigits(req.body?.number);
-  if (!manager.isPhone(number)) throw manager.httpError(400, 'الرقم مش صح.');
-  await manager.resetSession(number);
-  res.json({ ok: true });
-});
-
-app.use((req, res) => {
-  res.status(404).json({ error: 'not_found', message: 'مفيش حاجة بالاسم ده.' });
-});
-
-// eslint-disable-next-line no-unused-vars
-app.use((err, req, res, next) => {
-  const status = Number(err.status) || 500;
-  const ours = err.expose === true;
-  if (status >= 500) logger.error({ err: err.message, path: req.path }, 'request failed');
-  res.status(status).json({
-    error: ours ? 'request' : 'server',
-    message: ours ? err.message : 'حصلت مشكلة في السيرفر. جرب تاني.',
-  });
-});
-
-// كل خطوة في التشغيل ليها اسم، عشان لو وقعت تعرف هي فين بالظبط.
-let startupStep = 'boot';
-
-/** بيلخّص أي خطأ: الرسالة + حقول Postgres المهمة، من غير أي سر. */
-function describeError(err) {
-  if (!err || typeof err !== 'object') return { message: String(err), extra: '', stack: '' };
-  const keys = ['code', 'severity', 'detail', 'hint', 'where', 'table', 'column', 'routine', 'errno', 'syscall'];
-  const parts = [];
-  const details = {};
-  for (const key of keys) {
-    if (err[key] !== undefined && err[key] !== null && err[key] !== '') {
-      details[key] = String(err[key]);
-      parts.push(`${key}=${err[key]}`);
-    }
+function setPairButton() {
+  if (pairing) {
+    el.pairBtn.disabled = true;
+    el.pairBtn.textContent = 'بيجيب الكود...';
+    return;
   }
-  return {
-    message: err.message || String(err),
-    extra: parts.length ? ` | ${parts.join(' ')}` : '',
-    stack: typeof err.stack === 'string' ? err.stack : '',
-    ...details,
-  };
+  el.pairBtn.disabled = false;
+  el.pairBtn.textContent = el.codeInput.value ? 'كود جديد' : 'هات كود الربط';
 }
 
-function listen() {
-  return new Promise((resolve, reject) => {
-    const server = app.listen(config.port, '0.0.0.0', () => resolve(server));
-    server.on('error', reject);
-  });
+function renderState(state) {
+  lastState = state;
+  const { connection, registered, lastError, number, blocked } = state;
+
+  let dot = 'warn';
+  let text = 'مش متصل';
+  let hint = 'بيحاول يتصل تاني لوحده. لو فضل كده دقيقة، اطلب كود جديد.';
+
+  if (blocked) {
+    dot = 'bad';
+    text = 'الجلسة موقوفة';
+    hint = 'الجلسة دي اتوقفت من المطور. كلمه على لينك التواصل تحت.';
+  } else if (connection === 'open' && registered) {
+    dot = 'ok';
+    text = 'متصل';
+    hint = `البوت شغال على رقم ${number}. ابعت فيديو في أي شات أو جروب.`;
+  } else if (lastError === 'logged_out') {
+    dot = 'bad';
+    text = 'الجلسة اتلغت';
+    hint = 'الجهاز اتفصل من على الموبايل. اطلب كود جديد واربط تاني.';
+  } else if (lastError === 'connection_replaced') {
+    dot = 'bad';
+    text = 'جهاز تاني خد الجلسة';
+    hint = 'افصل الجهاز التاني من الأجهزة المرتبطة، وبعدين اربط من هنا تاني.';
+  } else if (connection === 'starting') {
+    dot = 'warn';
+    text = 'السيرفر بيصحى';
+    hint = 'استنى ثواني.';
+  } else if (connection === 'connecting') {
+    dot = 'warn';
+    text = registered ? 'بيتصل...' : 'مستني الربط';
+    hint = registered ? 'بيحاول يرجع الاتصال.' : 'اطلب كود الربط واكتبه في واتساب.';
+  }
+
+  el.dot.className = `dot ${dot}`;
+  el.stateText.textContent = text;
+  el.stateHint.textContent = hint;
+
+  el.stickerCount.textContent = String(state.stickerCount ?? 0);
+  el.messageCount.textContent = String(state.messageCount ?? 0);
+  el.maxSeconds.textContent = String(state.maxAudioSeconds ?? 10);
+  el.sessionNote.textContent = `الجلسة دي محفوظة في المتصفح ده بس. متسحش بيانات الموقع، وإلا هتحتاج تربط تاني.`;
+  el.logoutBtn.hidden = !registered;
+
+  el.events.innerHTML = '';
+  for (const event of state.events ?? []) {
+    const li = document.createElement('li');
+    const time = document.createElement('time');
+    const when = new Date(event.ts);
+    time.textContent = Number.isNaN(when.getTime())
+      ? ''
+      : when.toLocaleTimeString('ar-EG-u-nu-latn', { hour: '2-digit', minute: '2-digit' });
+    const span = document.createElement('span');
+    span.textContent = event.message || event.kind;
+    li.append(time, span);
+    el.events.append(li);
+  }
 }
 
-async function connectDatabase(attempts = 3) {
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      await initDb();
+function shortWhen(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const sameDay = date.toDateString() === new Date().toDateString();
+  return sameDay
+    ? date.toLocaleTimeString('ar-EG-u-nu-latn', { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleDateString('ar-EG-u-nu-latn', { day: 'numeric', month: 'short' });
+}
+
+function renderUsers(payload) {
+  const users = payload?.users ?? [];
+  el.usersCard.hidden = users.length === 0;
+  el.usersTotal.textContent = String(payload?.total ?? users.length);
+
+  el.usersList.innerHTML = '';
+  for (const user of users) {
+    const li = document.createElement('li');
+    li.className = user.blocked ? 'user blocked' : 'user';
+
+    const number = document.createElement('span');
+    number.className = 'unum';
+    number.dir = 'ltr';
+    number.textContent = user.number;
+
+    const meta = document.createElement('span');
+    meta.className = 'umeta';
+    meta.textContent = `${user.messageCount} رسالة · ${shortWhen(user.lastSeen)}`;
+
+    const button = document.createElement('button');
+    button.className = 'btn tiny ghost';
+    button.textContent = user.blocked ? 'إلغاء الحظر' : 'حظر';
+    button.addEventListener('click', () => toggleUser(user.number, !user.blocked, button));
+
+    li.append(number, meta, button);
+    el.usersList.append(li);
+  }
+}
+
+async function toggleUser(number, blocked, button) {
+  button.disabled = true;
+  try {
+    await api(blocked ? '/api/users/block' : '/api/users/unblock', {
+      method: 'POST',
+      body: { number },
+    });
+    await refresh({ notify: true });
+  } catch (err) {
+    button.disabled = false;
+    if (err.status === 401) {
+      forgetToken('الجلسة القديمة انتهت. اربط الرقم تاني.');
       return;
-    } catch (err) {
-      const details = describeError(err);
-      logger.error(
-        `postgres attempt ${attempt}/${attempts} failed: ${details.message}${details.extra}`,
-      );
-      if (attempt === attempts) throw err;
-      await new Promise((resolve) => setTimeout(resolve, 2000));
     }
+    window.alert(err.message);
   }
 }
 
-async function main() {
-  // نسخة واتساب بتتجاب قبل أي جلسة تفتح. لو الشبكة وقعت بنكمل بالنسخة
-  // اللي جوه المكتبة، وده بيبان في /healthz.
-  startupStep = 'whatsapp-version';
-  await manager.resolveWaVersion().catch((err) => {
-    logger.warn(`could not resolve the WhatsApp version: ${err.message}`);
-  });
-
-  startupStep = 'database';
-  logger.info(
-    `startup: connecting to postgres (${connectionInfo.sslMode}, host ${connectionInfo.host}, `
-      + `certificate verified: ${connectionInfo.verified})`,
-  );
-  if (!connectionInfo.verified) {
-    logger.warn(
-      'database certificate is NOT verified: set DATABASE_SSL_VERIFY=true before other people use this server',
-    );
+async function refresh({ notify = false } = {}) {
+  if (!token) {
+    showPair();
+    return null;
   }
-  await connectDatabase();
-
-  startupStep = 'http';
-  await listen();
-  logger.info(
-    `startup: http server on port ${config.port} (ffmpeg: ${ffmpegReady} at ${ffmpegPath()}, max sessions: ${config.maxSessions})`,
-  );
-
-  startupStep = 'sessions';
-  const restored = await manager.restoreSessions().catch((err) => {
-    const details = describeError(err);
-    logger.error(`could not restore sessions: ${details.message}${details.extra}`);
-    return 0;
-  });
-  logger.info(`startup: restored ${restored} session(s)`);
-  startupStep = 'running';
+  try {
+    const [state, users] = await Promise.all([
+      api('/api/status'),
+      api('/api/users').catch(() => null),
+    ]);
+    showStatus();
+    renderState(state);
+    renderUsers(users);
+    return state;
+  } catch (err) {
+    if (err.status === 401) {
+      // التوكن اللي في المتصفح مش موجود في الداتابيز: جلسة قديمة، أو الداتابيز
+      // اتعملت من جديد، أو الجلسة اتفصلت. بنمسحه بهدوء ونرجع للصفحة العادية
+      // من غير رسالة، لأن الزائر مالوش ذنب ومش المفروض يفك شفرة خطأ.
+      forgetToken();
+      if (notify) showError(el.pairError, 'الجلسة القديمة انتهت. اربط الرقم تاني.');
+      return null;
+    }
+    if (err.status === 403) {
+      showStatus();
+      renderState({ ...(lastState ?? {}), blocked: true, connection: 'close' });
+      return null;
+    }
+    el.stateHint.textContent = 'مش قادر أوصل للسيرفر. اتأكد إن الباك اند شغال.';
+    throw err;
+  }
 }
 
-let shuttingDown = false;
-async function shutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  logger.info({ signal }, 'shutting down');
-  await manager.stopAllSessions().catch(() => {});
-  await closeDb();
-  process.exit(0);
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(() => {
+    if (!document.hidden) refresh().catch(() => {});
+  }, 5000);
 }
 
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+function stopPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+}
 
-main().catch((err) => {
-  const details = describeError(err);
-  const line = `[fatal] startup failed at step "${startupStep}": ${details.message}${details.extra}`;
-  logger.error({ err: details }, line);
-  // سطر عادي كمان، عشان يبان في أي عارض لوجات حتى لو مش بيفك الـ JSON.
-  process.stderr.write(`\n${line}\n`);
-  if (details.stack) process.stderr.write(`${details.stack}\n`);
-  process.exit(1);
+function stopClaimPolling() {
+  if (claimTimer) clearInterval(claimTimer);
+  claimTimer = null;
+  el.waitHint.hidden = true;
+}
+
+// بنسأل السيرفر بالـ claim لحد ما الربط يخلص، وبعدها بناخد التوكن مرة واحدة.
+function watchClaim(claim) {
+  stopClaimPolling();
+  el.waitHint.hidden = false;
+  let tries = 0;
+
+  claimTimer = setInterval(async () => {
+    tries += 1;
+    if (tries > 150) {
+      stopClaimPolling();
+      showError(el.pairError, 'الربط أخد وقت طويل. جرب تطلب كود جديد.');
+      return;
+    }
+    try {
+      const result = await window.apiRequest(`/api/claim?claim=${encodeURIComponent(claim)}`);
+      if (result.status !== 'ready') return;
+      stopClaimPolling();
+      token = result.token;
+      localStorage.setItem(TOKEN_KEY, token);
+      el.codeBox.hidden = true;
+      el.codeInput.value = '';
+      el.codeNumber.hidden = true;
+      hideError(el.pairError);
+      await refresh();
+      startPolling();
+    } catch (err) {
+      if (err.status === 202) return;
+      stopClaimPolling();
+      if (err.status === 404) {
+        showError(el.pairError, 'الطلب ده خلص أو انتهت صلاحيته. اطلب كود جديد.');
+      }
+    }
+  }, 2000);
+}
+
+async function requestCode() {
+  if (pairing) return;
+  const number = toIntlNumber(el.numberInput.value);
+  el.numberInput.value = number;
+  if (number.length < 8) {
+    showError(el.pairError, 'اكتب الرقم بكود الدولة، أرقام بس.');
+    return;
+  }
+
+  pairing = true;
+  hideError(el.pairError);
+  setPairButton();
+
+  try {
+    const { code, claim, number: usedNumber } = await window.apiRequest('/api/pair', {
+      method: 'POST',
+      body: { number },
+    });
+    localStorage.setItem(NUMBER_KEY, usedNumber || number);
+    el.codeInput.value = code;
+    // الرقم اللي الكود اتعمل له فعلاً: لو مش رقم صاحب الموبايل، الربط هيفشل
+    // من غير سبب واضح، فبنوريه قبل ما يكتب الكود.
+    el.codeNumber.textContent = `الكود ده اتعمل للرقم ${usedNumber || number}. لو مش رقمك، اطلب كود جديد بالرقم الصح.`;
+    el.codeNumber.hidden = false;
+    el.codeBox.hidden = false;
+    watchClaim(claim);
+  } catch (err) {
+    showError(el.pairError, err.message);
+  } finally {
+    pairing = false;
+    setPairButton();
+  }
+}
+
+async function copyCode() {
+  const value = el.codeInput.value;
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    el.codeInput.select();
+    document.execCommand('copy');
+  }
+  el.copyBtn.textContent = 'اتنسخ ✓';
+  setTimeout(() => {
+    el.copyBtn.textContent = 'نسخ';
+  }, 1500);
+}
+
+async function logout() {
+  const sure = window.confirm('هتفصل الجلسة من على السيرفر. هتحتاج تربط بكود جديد. تمام؟');
+  if (!sure) return;
+  el.logoutBtn.disabled = true;
+  try {
+    await api('/api/logout', { method: 'POST' });
+  } catch (err) {
+    if (err.status !== 401) window.alert(err.message);
+  } finally {
+    el.logoutBtn.disabled = false;
+    forgetToken('اتفصلت. اربط الرقم تاني لما تحب.');
+  }
+}
+
+function boot() {
+  el.numberInput.value = localStorage.getItem(NUMBER_KEY) || '';
+  setPairButton();
+
+  if (!token) {
+    showPair();
+    return;
+  }
+
+  refresh()
+    .then(() => startPolling())
+    .catch(() => {});
+}
+
+el.pairBtn.addEventListener('click', requestCode);
+el.copyBtn.addEventListener('click', copyCode);
+el.logoutBtn.addEventListener('click', logout);
+el.numberInput.addEventListener('input', () => {
+  el.numberInput.value = onlyDigits(el.numberInput.value);
 });
+el.numberInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') requestCode();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && token) refresh().catch(() => {});
+});
+
+boot();
