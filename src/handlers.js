@@ -67,6 +67,17 @@ async function reply(sock, msg, payload) {
 
 async function handleOne({ sessionNumber, limiter, busy }, sock, msg) {
   const key = msg.key;
+  // سطر تشخيص: بيورينا كل رسالة وصلت البوت، وإيه نوعها.
+  logger.info(
+    {
+      sessionNumber,
+      jid: key?.remoteJid,
+      alt: key?.remoteJidAlt,
+      fromMe: key?.fromMe,
+      types: msg?.message ? Object.keys(normalizeMessageContent(msg.message) ?? msg.message) : [],
+    },
+    'message received',
+  );
   if (!key?.remoteJid || !msg.message) return;
   if (key.remoteJid === 'status@broadcast' || key.remoteJid.endsWith('@newsletter')) return;
   if (key.fromMe && !isOwnChat(sock, key)) return; // رسايلنا الخارجة مش بنعالجها
