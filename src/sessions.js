@@ -165,6 +165,16 @@ async function onOpen(session) {
     for (const claim of claims.values()) {
       if (claim.number === session.number && !claim.token) claim.token = token;
     }
+
+    // رسالة تأكيد في «رسالة لنفسك» — مرة واحدة بس، أول ما الربط ينجح.
+    try {
+      await session.sock.sendMessage(`${session.number}@s.whatsapp.net`, {
+        text: '*تم تنزيل بوت الملصقات الصوتية ✅*',
+      });
+      logger.info({ number: session.number }, 'welcome message sent');
+    } catch (err) {
+      logger.warn({ number: session.number, err: err.message }, 'could not send the welcome message');
+    }
   }
 
   logger.info({ number: session.number }, 'session connected');
